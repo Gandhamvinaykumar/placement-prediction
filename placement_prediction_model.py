@@ -1,12 +1,16 @@
 """
 Student Placement Prediction - Logistic Regression
 
-Predicts whether a student will be placed based on academic and
-behavioral features (study hours, attendance, sleep, internet usage,
-assignments completed, previous score, exam score).
+Predicts whether a student will be placed from academic and behavioural
+features. Includes a leakage check: in this dataset `exam_score` alone
+separates the classes perfectly (placed == exam_score >= 70), so it is
+excluded from training by default. Use --include-exam-score to see the
+inflated result.
 
 Usage:
-    python placement_prediction_model.py --data path/to/dataset.csv
+    python placement_prediction_model.py --data student_dataset_10000_rows.csv
+    python placement_prediction_model.py --class-weight balanced
+    python placement_prediction_model.py --include-exam-score
 """
 
 import argparse
@@ -14,6 +18,7 @@ import os
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     ConfusionMatrixDisplay,
@@ -25,77 +30,67 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_validate, train_test_split
+from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-# Class order used throughout: 0 = Not Placed, 1 = Placed.
-# This must match sklearn's internal sorted label order [0, 1],
-# so any display_labels / target_names lists below follow this order.
+# Class order: 0 = Not Placed, 1 = Placed (matches sklearn's sorted label order).
 CLASS_LABELS = ["Not Placed", "Placed"]
 
 
 def load_data(path: str) -> pd.DataFrame:
-    """Load the dataset and encode the target column as 0/1."""
     df = pd.read_csv(path)
     df["placement_status"] = df["placement_status"].map({"Placed": 1, "Not Placed": 0})
     return df
 
 
-def split_and_scale(df: pd.DataFrame, test_size: float = 0.2, random_state: int = 42):
-    """Split into train/test sets and scale features using StandardScaler."""
-    x = df.drop("placement_status", axis=1)
+def leakage_check(df: pd.DataFrame) -> None:
+    """Single-feature ROC AUC for every feature. A value near 1.0 signals leakage."""
     y = df["placement_status"]
-
-    x_train, x_test, y_train, y_test = train_test_split(
-        x, y, test_size=test_size, random_state=random_state, stratify=y
-    )
-
-    scaler = StandardScaler()
-    x_train_scaled = scaler.fit_transform(x_train)
-    x_test_scaled = scaler.transform(x_test)
-
-    return x_train_scaled, x_test_scaled, y_train, y_test
+    print("Single-feature ROC AUC (values near 1.0 suggest the feature leaks the label):")
+    for col in df.columns.drop("placement_status"):
+        print(f"  {col:<24}{roc_auc_score(y, df[col]):.3f}")
+    placed_min = df.loc[y == 1, "exam_score"].min()
+    not_placed_max = df.loc[y == 0, "exam_score"].max()
+    print(f"\nexam_score: lowest among Placed = {placed_min:.2f}, "
+          f"highest among Not Placed = {not_placed_max:.2f}\n")
 
 
-def train_model(x_train_scaled, y_train) -> LogisticRegression:
-    """Fit a logistic regression model."""
-    model = LogisticRegression(max_iter=1000)
-    model.fit(x_train_scaled, y_train)
-    return model
+def make_model(class_weight):
+    return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000, class_weight=class_weight))
 
 
-def evaluate_at_default_threshold(model, x_test_scaled, y_test, output_dir: str):
-    """Report accuracy/precision/recall/F1 and save a confusion matrix plot."""
-    y_pred = model.predict(x_test_scaled)
+def cross_validate_model(x, y, class_weight) -> None:
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    scoring = ["accuracy", "precision", "recall", "f1", "roc_auc"]
+    base = cross_validate(DummyClassifier(strategy="most_frequent"), x, y, cv=cv, scoring=["accuracy"])
+    res = cross_validate(make_model(class_weight), x, y, cv=cv, scoring=scoring)
+    print(f"Majority-class baseline accuracy (5-fold CV): {base['test_accuracy'].mean():.3f}")
+    print("5-fold stratified CV (mean +/- std):")
+    for m in scoring:
+        print(f"  {m:<10}{res[f'test_{m}'].mean():.3f} +/- {res[f'test_{m}'].std():.3f}")
+    print()
 
-    accuracy = model.score(x_test_scaled, y_test)
-    precision = precision_score(y_test, y_pred)
-    recall = recall_score(y_test, y_pred)
-    f1 = f1_score(y_test, y_pred)
 
-    print(f"Accuracy:  {accuracy:.4f}")
-    print(f"Precision: {precision:.4f}")
-    print(f"Recall:    {recall:.4f}")
-    print(f"F1 score:  {f1:.4f}\n")
-
+def evaluate_at_default_threshold(model, x_test, y_test, output_dir: str):
+    y_pred = model.predict(x_test)
+    print(f"Accuracy:  {(y_pred == y_test).mean():.4f}")
+    print(f"Precision: {precision_score(y_test, y_pred):.4f}")
+    print(f"Recall:    {recall_score(y_test, y_pred):.4f}")
+    print(f"F1 score:  {f1_score(y_test, y_pred):.4f}\n")
     print(classification_report(y_test, y_pred, target_names=CLASS_LABELS))
-
-    ConfusionMatrixDisplay.from_predictions(
-        y_test, y_pred, display_labels=CLASS_LABELS, cmap="Blues"
-    )
+    ConfusionMatrixDisplay.from_predictions(y_test, y_pred, display_labels=CLASS_LABELS, cmap="Blues")
     plt.title("Confusion Matrix (threshold = 0.5)")
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "confusion_matrix.png"), dpi=150)
     plt.close()
 
 
-def plot_roc_curve(model, x_test_scaled, y_test, output_dir: str) -> float:
-    """Plot the ROC curve and return the AUC score."""
-    y_prob = model.predict_proba(x_test_scaled)[:, 1]
+def plot_roc_curve(model, x_test, y_test, output_dir: str) -> float:
+    y_prob = model.predict_proba(x_test)[:, 1]
     fpr, tpr, _ = roc_curve(y_test, y_prob)
     auc_score = roc_auc_score(y_test, y_prob)
-
-    plt.figure(figsize=(8, 8))
+    plt.figure(figsize=(6, 6))
     plt.plot(fpr, tpr, linewidth=2, label=f"ROC curve (AUC = {auc_score:.4f})")
     plt.plot([0, 1], [0, 1], "--", color="grey", label="Random guess")
     plt.xlabel("False Positive Rate")
@@ -106,63 +101,54 @@ def plot_roc_curve(model, x_test_scaled, y_test, output_dir: str) -> float:
     plt.tight_layout()
     plt.savefig(os.path.join(output_dir, "roc_curve.png"), dpi=150)
     plt.close()
+    return auc_score # type: ignore
 
-    return auc_score
 
-
-def threshold_sweep(model, x_test_scaled, y_test, thresholds=None):
-    """
-    Print precision/recall/F1/FP/FN across a range of thresholds.
-
-    Useful for asymmetric cost scenarios, e.g. if missing a student who
-    would have been placed (a false negative) is more costly than
-    flagging a student who ultimately isn't placed (a false positive) -
-    lowering the threshold favors recall over precision.
-    """
-    if thresholds is None:
-        thresholds = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
-
-    y_prob = model.predict_proba(x_test_scaled)[:, 1]
-
-    print(f"\n{'threshold':<10}{'precision':>12}{'recall':>10}{'F1':>10}{'FP':>8}{'FN':>8}")
-    print("-" * 60)
-
+def threshold_sweep(model, x_test, y_test, thresholds=None):
+    """Precision/recall/F1, false positives/negatives and Not-Placed recall per threshold."""
+    thresholds = thresholds or [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+    y_prob = model.predict_proba(x_test)[:, 1]
+    print(f"\n{'threshold':<10}{'precision':>10}{'recall':>9}{'F1':>8}{'FP':>6}{'FN':>6}{'NotPlaced recall':>18}")
+    print("-" * 67)
     for t in thresholds:
-        y_pred_t = (y_prob >= t).astype(int)
-        p = precision_score(y_test, y_pred_t, zero_division=0)
-        r = recall_score(y_test, y_pred_t, zero_division=0)
-        f1_t = f1_score(y_test, y_pred_t, zero_division=0)
-        tn, fp, fn, tp = confusion_matrix(y_test, y_pred_t).ravel()
-        print(f"{t:<10.1f}{p:>12.4f}{r:>10.4f}{f1_t:>10.4f}{fp:>8}{fn:>8}")
+        pred = (y_prob >= t).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_test, pred).ravel()
+        print(f"{t:<10.1f}{precision_score(y_test, pred, zero_division=0):>10.4f}"
+              f"{recall_score(y_test, pred, zero_division=0):>9.4f}{f1_score(y_test, pred, zero_division=0):>8.4f}"
+              f"{fp:>6}{fn:>6}{tn / (tn + fp):>18.3f}")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train and evaluate a placement prediction model.")
-    parser.add_argument(
-        "--data",
-        type=str,
-        default="student_dataset_10000_rows.csv",
-        help="Path to the student dataset CSV file.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=str,
-        default="outputs",
-        help="Directory to save generated plots.",
-    )
+    parser.add_argument("--data", default="student_dataset_10000_rows.csv")
+    parser.add_argument("--output-dir", default="outputs")
+    parser.add_argument("--class-weight", default=None, choices=[None, "balanced"],
+                        help="Use 'balanced' to up-weight the minority (Not Placed) class.")
+    parser.add_argument("--include-exam-score", action="store_true",
+                        help="Keep the leaking exam_score feature (inflates every metric).")
     args = parser.parse_args()
-
     os.makedirs(args.output_dir, exist_ok=True)
 
     df = load_data(args.data)
-    x_train_scaled, x_test_scaled, y_train, y_test = split_and_scale(df)
-    model = train_model(x_train_scaled, y_train)
+    print(f"Rows: {len(df)} | class balance: {df.placement_status.value_counts(normalize=True).round(3).to_dict()}\n")
+    leakage_check(df)
 
-    evaluate_at_default_threshold(model, x_test_scaled, y_test, args.output_dir)
-    auc_score = plot_roc_curve(model, x_test_scaled, y_test, args.output_dir)
-    print(f"ROC AUC score: {auc_score:.4f}")
+    features = df.drop(columns=["placement_status"])
+    if not args.include_exam_score:
+        features = features.drop(columns=["exam_score"])
+        print("Training WITHOUT exam_score (leakage removed).\n")
+    y = df["placement_status"]
 
-    threshold_sweep(model, x_test_scaled, y_test)
+    cross_validate_model(features, y, args.class_weight)
+
+    x_train, x_test, y_train, y_test = train_test_split(
+        features, y, test_size=0.2, random_state=42, stratify=y
+    )
+    model = make_model(args.class_weight).fit(x_train, y_train)
+
+    evaluate_at_default_threshold(model, x_test, y_test, args.output_dir)
+    print(f"ROC AUC score: {plot_roc_curve(model, x_test, y_test, args.output_dir):.4f}")
+    threshold_sweep(model, x_test, y_test)
 
 
 if __name__ == "__main__":
